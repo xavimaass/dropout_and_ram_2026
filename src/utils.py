@@ -2,15 +2,20 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from sklearn.datasets import fetch_openml
 from sklearn.model_selection import train_test_split
 from torchvision import datasets as tv_datasets
 
 from src.jax_resnet.model import FiniteResNetParams, batched_forward_track
 
-def make_dataset_mnist(N=None, seed=42, digits=None):
-    mnist = fetch_openml('mnist_784', version=1, as_frame=False)
-    X, Y = mnist.data.astype(np.float32) / 255.0, mnist.target.astype(np.int32)
+def make_dataset_mnist(N=None, seed=42, digits=None, root='./datasets/mnist'):
+    """Load MNIST without OpenML, cache under `root`, and return JAX arrays."""
+    train = tv_datasets.MNIST(root=root, train=True, download=True)
+    test = tv_datasets.MNIST(root=root, train=False, download=True)
+
+    # Match OpenML's train-then-test ordering before our seeded subsample/split.
+    images = np.concatenate((train.data.numpy(), test.data.numpy()))
+    X = images.reshape(len(images), -1).astype(np.float32) / 255.0
+    Y = np.concatenate((train.targets.numpy(), test.targets.numpy())).astype(np.int32)
 
     # Filter to chosen digits
     if digits is not None:

@@ -7,6 +7,21 @@ The repository is set up using [`uv`](https://docs.astral.sh/uv/). To run this c
 uv sync
 ```
 
+MNIST is downloaded through torchvision and cached in `datasets/mnist/MNIST/raw/`;
+it does not require the OpenML API. The loader combines the original training and
+test sets before applying the experiment's digit filter, seeded subsample, and
+80/20 split, preserving the previous data preparation.
+
+For a machine without internet access, first populate the cache on a connected
+machine:
+
+```bash
+uv run python -c "from src.utils import make_dataset_mnist; make_dataset_mnist(N=1000, digits=[4, 7])"
+```
+
+Then copy `datasets/mnist/` to the same location in the other machine's checkout.
+Subsequent runs reuse the cached files without downloading them again.
+
 The folder `src` contains the source code for the ResNet implementation. 
 The code for reproducing the result is organized in the following jupyter notebooks:
 - `mnist_config.py` and `cifar10_config` contain all the parameters to set up the runs of the different experiments (respectively on the MNIST and CIFAR10 datasets).
