@@ -84,6 +84,10 @@ _VARIANT_BASE_SHAPES = {
 }
 
 
+def shares_mask_across_coordinates(variant: InternalDropoutVariant) -> bool:
+    return _VARIANT_BASE_SHAPES[variant][1] == 1
+
+
 def _single_source_tail_variant(variant: InternalDropoutVariant) -> InternalDropoutVariant:
     """Map a variant to the single-source behavior for a single M-particle tail.
 

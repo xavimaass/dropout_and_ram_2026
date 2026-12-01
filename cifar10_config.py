@@ -18,8 +18,13 @@ ACTIVATION = tanh
 num_repetitions = 15
 LOOP_SEED = 48
 
-BASE_SETTING_STR = (
-    f'_cifar10_tau{tau}_q{q}_nsteps{n_steps}_din{d_in}_dout{d_out}'
-    f'_seed{seed}_N{N}_numrepetitions{num_repetitions}_loopseed{LOOP_SEED}'
-    f'_batchsize{batch_size}_lpss{last_particle_single_source}_evalevery{eval_every}'
-)
+
+def setting_str(tau=tau, q=q, n_steps=n_steps, num_repetitions=num_repetitions):
+    return (
+        f'_cifar10_tau{tau}_q{q}_nsteps{n_steps}_din{d_in}_dout{d_out}'
+        f'_seed{seed}_N{N}_numrepetitions{num_repetitions}_loopseed{LOOP_SEED}'
+        f'_batchsize{batch_size}_lpss{last_particle_single_source}_evalevery{eval_every}'
+    )
+
+
+BASE_SETTING_STR = setting_str()

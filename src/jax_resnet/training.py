@@ -1,6 +1,6 @@
 import jax
 import jax.numpy as jnp
-from .dropout_masks import sample_dropout_mask, sample_zero_mask
+from .dropout_masks import sample_dropout_mask, sample_zero_mask, shares_mask_across_coordinates
 from .model import batched_forward, batched_forward_dropout, batched_forward_track, batched_forward_dropout_track
 from .losses import quadratic_mean_error, cross_entropy_from_logits
 from .activations import tanh
@@ -151,6 +151,15 @@ def _resolve_lr(shared_lr, override_lr):
     return shared_lr if override_lr is None else override_lr
 
 
+def _apply_direction(params, direction, lr_in, lr_out, lr_U, lr_V):
+    return params._replace(
+        W_in=params.W_in - lr_in * direction.W_in,
+        W_out=params.W_out - lr_out * direction.W_out,
+        U=params.U - lr_U * direction.U,
+        V=params.V - lr_V * direction.V,
+    )
+
+
 def _maybe_subsample(key, X, Y, batch_size):
     """Returns (X_batch, Y_batch). If batch_size is None, returns full dataset."""
     if batch_size is None:
@@ -211,11 +220,9 @@ def apply_custom_sgd(params, grads, lr, lr_in=None, lr_out=None, lr_U=None, lr_V
     lr_U = _resolve_lr(lr, lr_U)
     lr_V = _resolve_lr(lr, lr_V)
 
-    return params._replace(
-        W_in=params.W_in - (lr_in * lr_scales["W_in"]) * grads.W_in,
-        W_out=params.W_out - (lr_out * lr_scales["W_out"]) * grads.W_out,
-        U=params.U - (lr_U * lr_scales["U"]) * grads.U,
-        V=params.V - (lr_V * lr_scales["V"]) * grads.V,
+    return _apply_direction(
+        params, grads, lr_in * lr_scales["W_in"], lr_out * lr_scales["W_out"],
+        lr_U * lr_scales["U"], lr_V * lr_scales["V"],
     )
 
 
@@ -279,32 +286,42 @@ def gd_step_ram_ce(current_params, X_train, Y_train, mask, lr, lr_in=None, lr_ou
     return gd_step_generic(current_params, X_train, Y_train, lr, loss_fn, mask=mask, variant="ram", lr_in=lr_in, lr_out=lr_out, lr_U=lr_U, lr_V=lr_V)
 
 
-# Generic GD STEP (unifies mse/ce, standard/dropout/ram)
-def gd_step_generic(current_params, X, Y, lr, loss_fn, mask=None, variant="standard", lr_in=None, lr_out=None, lr_U=None, lr_V=None):
-    """Generic gradient descent step.
+def optimizer_step(current_params, state, X, Y, lr, loss_fn, mask=None, variant="standard",
+                   optimizer=None, lr_in=None, lr_out=None, lr_U=None, lr_V=None):
+    """Return (params, state, loss). Initialize state with optimizer.init(params).
 
-    - `loss_fn` should be a callable with signature either
-        (params, X, Y) -> loss  (for standard/ram)
-      or
-        (params, X, Y, mask) -> loss  (for dropout)
-      Caller must pass the appropriate loss_fn for the variant.
-    - `variant` in {"standard", "dropout", "ram"}.
+    Dropout differentiates loss_fn(params, X, Y, mask). RaM differentiates
+    loss_fn(params, X, Y), then masks the gradient before the optimizer sees it.
+    For the particle comparison, supply one mask per unit shared across D and X.
+    optimizer=None selects the paper's SGD, with empty state.
     """
-    if variant == "standard":
+    if variant in ("dropout", "ram") and mask is None:
+        raise ValueError(f"{variant} variant requires a mask")
+    if variant == "dropout":
+        train_loss, grads = jax.value_and_grad(loss_fn)(current_params, X, Y, mask)
+    elif variant in ("standard", "ram"):
         train_loss, grads = jax.value_and_grad(loss_fn)(current_params, X, Y)
-    elif variant == "dropout":
-        if mask is None:
-            raise ValueError("dropout variant requires a mask")
-        # loss_fn is expected to accept mask as last arg
-        wrapped = lambda p, Xb, Yb: loss_fn(p, Xb, Yb, mask)
-        train_loss, grads = jax.value_and_grad(wrapped)(current_params, X, Y)
-    elif variant == "ram":
-        train_loss, grads = jax.value_and_grad(loss_fn)(current_params, X, Y)
-        grads = _mask_ram_grads(grads, mask)
+        if variant == "ram":
+            grads = _mask_ram_grads(grads, mask)
     else:
         raise ValueError(f"Unknown variant: {variant}")
 
-    next_params = apply_custom_sgd(current_params, grads, lr, lr_in, lr_out, lr_U, lr_V)
+    if optimizer is None:
+        next_params = apply_custom_sgd(current_params, grads, lr, lr_in, lr_out, lr_U, lr_V)
+    else:
+        direction, state = optimizer.update(grads, state)
+        next_params = _apply_direction(
+            current_params, direction, _resolve_lr(lr, lr_in), _resolve_lr(lr, lr_out),
+            _resolve_lr(lr, lr_U), _resolve_lr(lr, lr_V),
+        )
+    return next_params, state, train_loss
+
+
+def gd_step_generic(current_params, X, Y, lr, loss_fn, mask=None, variant="standard", lr_in=None, lr_out=None, lr_U=None, lr_V=None):
+    next_params, _, train_loss = optimizer_step(
+        current_params, (), X, Y, lr, loss_fn, mask, variant,
+        lr_in=lr_in, lr_out=lr_out, lr_U=lr_U, lr_V=lr_V,
+    )
     return next_params, train_loss
 
 
@@ -318,33 +335,24 @@ gd_step_ram_ce_jit = jax.jit(gd_step_ram_ce)
 
 
 # TRAIN LOOP
-def train_scan(params, X_train, Y_train, X_test, Y_test, lr, n_steps, eval_every=10, print_every=10, lr_in=None, lr_out=None, lr_U=None, lr_V=None, activation=None):
+def train_scan(params, X_train, Y_train, X_test, Y_test, lr, n_steps, eval_every=10, print_every=10, lr_in=None, lr_out=None, lr_U=None, lr_V=None, activation=None, optimizer=None):
     if activation is None:
         activation = tanh
-    
-    def track_forward(current_params, X):
-        return batched_forward_track(current_params, X, activation)
 
-    def step_fn(current_params, step_num):
-        next_params, train_loss = gd_step(current_params, X_train, Y_train, lr, lr_in, lr_out, lr_U, lr_V, activation=activation)
-
-        metrics = _maybe_compute_metrics_jax(step_num, n_steps, eval_every, next_params, X_train, Y_train, X_test, Y_test, train_loss, track_forward, _build_metrics)
-        _maybe_debug_print(step_num, train_loss, metrics["noiseless_train_loss"], metrics["test_loss"], print_every)
-        return next_params, metrics
-
-    final_params, history = jax.lax.scan(
-        step_fn,
-        init=params,
-        xs=jnp.arange(n_steps)
+    return train_scan_generic(
+        params, X_train, Y_train, X_test, Y_test, lr, n_steps,
+        loss_fn_params=lambda p, X, Y: mse_loss(p, X, Y, activation),
+        metrics_fn=_build_metrics,
+        track_forward_fn=lambda p, X: batched_forward_track(p, X, activation),
+        eval_every=eval_every, print_every=print_every, optimizer=optimizer,
+        lr_in=lr_in, lr_out=lr_out, lr_U=lr_U, lr_V=lr_V,
     )
-    # Keep only evaluation steps (and final step) in the returned history
-    history = _filter_history_by_eval(history, n_steps, eval_every)
-    return final_params, history
-
-train_scan_jit = jax.jit(train_scan, static_argnames=("n_steps", "eval_every"))
 
 
-def train_scan_ce(params, X_train, Y_train, X_test, Y_test, lr, n_steps, eval_every=10, print_every=10, lr_in=None, lr_out=None, lr_U=None, lr_V=None, batch_size=None, key=None, metrics_on_batch=False, track_outputs=True, activation=None):
+train_scan_jit = jax.jit(train_scan, static_argnames=("n_steps", "eval_every", "activation", "optimizer"))
+
+
+def train_scan_ce(params, X_train, Y_train, X_test, Y_test, lr, n_steps, eval_every=10, print_every=10, lr_in=None, lr_out=None, lr_U=None, lr_V=None, batch_size=None, key=None, metrics_on_batch=False, track_outputs=True, activation=None, optimizer=None):
     """CE training with optional mini-batch SGD support."""
     if activation is None:
         activation = tanh
@@ -372,6 +380,7 @@ def train_scan_ce(params, X_train, Y_train, X_test, Y_test, lr, n_steps, eval_ev
         eval_every=eval_every,
         print_every=print_every,
         metrics_on_batch=metrics_on_batch,
+        optimizer=optimizer,
         lr_in=lr_in,
         lr_out=lr_out,
         lr_U=lr_U,
@@ -380,7 +389,16 @@ def train_scan_ce(params, X_train, Y_train, X_test, Y_test, lr, n_steps, eval_ev
     return final_params, history
 
 
-train_scan_ce_jit = jax.jit(train_scan_ce, static_argnames=("n_steps", "batch_size", "metrics_on_batch", "track_outputs", "activation", "eval_every"))
+train_scan_ce_jit = jax.jit(train_scan_ce, static_argnames=("n_steps", "batch_size", "metrics_on_batch", "track_outputs", "activation", "eval_every", "optimizer"))
+
+
+def _resolve_mask_variant(name, optimizer, D, *, ram=False):
+    if name is None:
+        return "elementwise" if optimizer is None else "full_unit_dropout"
+    if ram and optimizer is not None and D > 1 and not shares_mask_across_coordinates(name):
+        raise ValueError("RaM with Adam or Muon requires a scalar mask per unit shared across D. "
+                         "Use internal_dropout_variant='full_unit_dropout' for independent units.")
+    return name
 
 
 def train_scan_generic(
@@ -403,6 +421,7 @@ def train_scan_generic(
     eval_every=10,
     print_every=10,
     metrics_on_batch=False,
+    optimizer=None,
     **lr_kwargs,
 ):
     """Generic training scan that handles standard / dropout / ram variants.
@@ -422,22 +441,28 @@ def train_scan_generic(
     if needs_key and key is None:
         raise ValueError("key required for mask_sampler or SGD batch_size")
 
-    # Only split key if both mask_sampler and batch_size are used; otherwise use key directly
-    if mask_sampler is not None and batch_size is not None:
+    # Adaptive clean baselines use the same batch stream as the two masked runs.
+    # The original SGD baseline draws its batches directly from key.
+    key_mask, key_batch = key, key
+    if batch_size is not None and (mask_sampler is not None or optimizer is not None):
         key_mask, key_batch = jax.random.split(key)
-    elif mask_sampler is not None:
-        key_mask = key
-        key_batch = None
-    elif batch_size is not None:
-        key_mask = None
-        key_batch = key
-    else:
-        key_mask, key_batch = None, None
 
     mask_keys = jax.random.split(key_mask, n_steps) if mask_sampler is not None else None
     batch_keys = jax.random.split(key_batch, n_steps) if batch_size is not None else None
 
-    def step_fn(current_params, scan_inputs):
+    if mask_sampler is sample_dropout_mask:
+        mask_kwargs = dict(mask_kwargs or {})
+        # The sampler accepts internal_variant after the three keep rates.
+        if len(mask_args) > 3:
+            name = _resolve_mask_variant(mask_args[3], optimizer, D, ram=variant == "ram")
+            mask_args = (*mask_args[:3], name, *mask_args[4:])
+        else:
+            mask_kwargs["internal_variant"] = _resolve_mask_variant(
+                mask_kwargs.get("internal_variant"), optimizer, D, ram=variant == "ram",
+            )
+
+    def step_fn(carry, scan_inputs):
+        current_params, state = carry
         mask_key, batch_key, step_num = scan_inputs
 
         X_batch, Y_batch = _maybe_subsample(batch_key, X_train, Y_train, batch_size)
@@ -448,14 +473,16 @@ def train_scan_generic(
             else None
         )
 
-        next_params, train_loss = gd_step_generic(
+        next_params, state, train_loss = optimizer_step(
             current_params,
+            state,
             X_batch,
             Y_batch,
             lr,
             loss_fn_params,
             mask=mask,
             variant=variant,
+            optimizer=optimizer,
             **lr_kwargs,
         )
 
@@ -468,7 +495,7 @@ def train_scan_generic(
         
         metrics = _maybe_compute_metrics_jax(step_num, n_steps, eval_every, next_params, X_train, Y_train, X_test, Y_test, train_loss, track_forward_fn, build_metrics_fn_local)
         _maybe_debug_print(step_num, train_loss, metrics["noiseless_train_loss"], metrics["test_loss"], print_every)
-        return next_params, metrics
+        return (next_params, state), metrics
 
     dummy_keys = jnp.zeros((n_steps, 2), dtype=jnp.uint32)
     xs = (
@@ -477,7 +504,8 @@ def train_scan_generic(
         jnp.arange(n_steps),
     )
 
-    final_params, history = jax.lax.scan(step_fn, init=params, xs=xs)
+    state = () if optimizer is None else optimizer.init(params)
+    (final_params, _), history = jax.lax.scan(step_fn, init=(params, state), xs=xs)
     # Keep only evaluation steps (and final step) in the returned history
     history = _filter_history_by_eval(history, n_steps, eval_every)
     return final_params, history
@@ -485,7 +513,8 @@ def train_scan_generic(
 
 train_scan_generic_jit = jax.jit(
     train_scan_generic,
-    static_argnames=("n_steps", "variant", "batch_size", "metrics_on_batch", "eval_every"),
+    static_argnames=("n_steps", "variant", "batch_size", "metrics_on_batch", "eval_every",
+                     "loss_fn_params", "metrics_fn", "track_forward_fn", "mask_sampler", "optimizer"),
 )
 
 def train_dropout_scan(
@@ -506,13 +535,14 @@ def train_dropout_scan(
     lr_out=None,
     lr_U=None,
     lr_V=None,
-    internal_dropout_variant="elementwise",
+    internal_dropout_variant=None,
     single_source_last_particle=False,
     mask_distribution="rescaled_bernoulli",
     batch_size=None,
     metrics_on_batch=False,
     track_outputs=True,
     activation=None,
+    optimizer=None,
 ):
     if activation is None:
         activation = tanh
@@ -552,6 +582,7 @@ def train_dropout_scan(
         eval_every=eval_every,
         print_every=print_every,
         metrics_on_batch=metrics_on_batch,
+        optimizer=optimizer,
         lr_in=lr_in,
         lr_out=lr_out,
         lr_U=lr_U,
@@ -563,7 +594,7 @@ def train_dropout_scan(
 
 train_dropout_scan_jit = jax.jit(
     train_dropout_scan,
-    static_argnames=("n_steps", "internal_dropout_variant", "single_source_last_particle", "mask_distribution", "batch_size", "metrics_on_batch", "track_outputs", "activation", "eval_every"),
+    static_argnames=("n_steps", "internal_dropout_variant", "single_source_last_particle", "mask_distribution", "batch_size", "metrics_on_batch", "track_outputs", "activation", "eval_every", "optimizer"),
 )
 
 
@@ -585,13 +616,14 @@ def train_dropout_scan_ce(
     lr_out=None,
     lr_U=None,
     lr_V=None,
-    internal_dropout_variant="elementwise",
+    internal_dropout_variant=None,
     single_source_last_particle=False,
     mask_distribution="rescaled_bernoulli",
     batch_size=None,
     metrics_on_batch=False,
     track_outputs=True,
     activation=None,
+    optimizer=None,
 ):
     if activation is None:
         activation = tanh
@@ -630,6 +662,7 @@ def train_dropout_scan_ce(
         eval_every=eval_every,
         print_every=print_every,
         metrics_on_batch=metrics_on_batch,
+        optimizer=optimizer,
         lr_in=lr_in,
         lr_out=lr_out,
         lr_U=lr_U,
@@ -641,7 +674,7 @@ def train_dropout_scan_ce(
 
 train_dropout_scan_ce_jit = jax.jit(
     train_dropout_scan_ce,
-    static_argnames=("n_steps", "internal_dropout_variant", "single_source_last_particle", "mask_distribution", "batch_size", "metrics_on_batch", "track_outputs", "activation", "eval_every"),
+    static_argnames=("n_steps", "internal_dropout_variant", "single_source_last_particle", "mask_distribution", "batch_size", "metrics_on_batch", "track_outputs", "activation", "eval_every", "optimizer"),
 )
 
 
@@ -663,13 +696,14 @@ def train_ram_scan(
     lr_out=None,
     lr_U=None,
     lr_V=None,
-    internal_dropout_variant="elementwise",
+    internal_dropout_variant=None,
     single_source_last_particle=False,
     mask_distribution="rescaled_bernoulli",
     batch_size=None,
     metrics_on_batch=False,
     track_outputs=True,
     activation=None,
+    optimizer=None,
 ):
     if activation is None:
         activation = tanh
@@ -697,7 +731,7 @@ def train_ram_scan(
         variant="ram",
         key=key,
         mask_sampler=sample_dropout_mask,
-        mask_args=(q_layers, 1.0, 1.0),
+        mask_args=(q_layers, q_in, q_out),
         mask_kwargs={
             "internal_variant": internal_dropout_variant,
             "single_source_last_particle": single_source_last_particle,
@@ -707,6 +741,7 @@ def train_ram_scan(
         eval_every=eval_every,
         print_every=print_every,
         metrics_on_batch=metrics_on_batch,
+        optimizer=optimizer,
         lr_in=lr_in,
         lr_out=lr_out,
         lr_U=lr_U,
@@ -718,7 +753,7 @@ def train_ram_scan(
 
 train_ram_scan_jit = jax.jit(
     train_ram_scan,
-    static_argnames=("n_steps", "internal_dropout_variant", "single_source_last_particle", "mask_distribution", "batch_size", "metrics_on_batch", "track_outputs", "activation", "eval_every"),
+    static_argnames=("n_steps", "internal_dropout_variant", "single_source_last_particle", "mask_distribution", "batch_size", "metrics_on_batch", "track_outputs", "activation", "eval_every", "optimizer"),
 )
 
 
@@ -740,13 +775,14 @@ def train_ram_scan_ce(
     lr_out=None,
     lr_U=None,
     lr_V=None,
-    internal_dropout_variant="elementwise",
+    internal_dropout_variant=None,
     single_source_last_particle=False,
     mask_distribution="rescaled_bernoulli",
     batch_size=None,
     metrics_on_batch=False,
     track_outputs=True,
     activation=None,
+    optimizer=None,
 ):
     if activation is None:
         activation = tanh
@@ -784,6 +820,7 @@ def train_ram_scan_ce(
         eval_every=eval_every,
         print_every=print_every,
         metrics_on_batch=metrics_on_batch,
+        optimizer=optimizer,
         lr_in=lr_in,
         lr_out=lr_out,
         lr_U=lr_U,
@@ -795,5 +832,5 @@ def train_ram_scan_ce(
 
 train_ram_scan_ce_jit = jax.jit(
     train_ram_scan_ce,
-    static_argnames=("n_steps", "internal_dropout_variant", "single_source_last_particle", "mask_distribution", "batch_size", "metrics_on_batch", "track_outputs", "activation", "eval_every"),
+    static_argnames=("n_steps", "internal_dropout_variant", "single_source_last_particle", "mask_distribution", "batch_size", "metrics_on_batch", "track_outputs", "activation", "eval_every", "optimizer"),
 )

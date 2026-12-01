@@ -1,31 +1,18 @@
+import argparse
 import pickle
+from pathlib import Path
+
 import jax
 import jax.numpy as jnp
 from jax import random
 
 from src.jax_resnet.model import init_params
+from src.jax_resnet.optimizers import Adam, ParticleMuon
 from src.jax_resnet.training import train_scan_ce_jit, train_dropout_scan_ce_jit, train_ram_scan_ce_jit
 from src.utils import align_tracked_particle_across_layers
 
 DATASET = "mnist"  # Task to solve: "mnist" or "cifar10"
 mask_distribution = "rescaled_bernoulli" # Distribution for sampling the dropout mask. Options: "rescaled_bernoulli" or "centered_gaussian"
-
-if DATASET == "mnist":
-    from mnist_config import (
-        d_in, d_out, seed, N, X_train, Y_train, X_test, Y_test, 
-        tau, n_steps, lr_in, lr_out, q, batch_size, 
-        last_particle_single_source, eval_every, ACTIVATION, num_repetitions, LOOP_SEED,
-        BASE_SETTING_STR
-        )
-elif DATASET == "cifar10":
-    from cifar10_config import (
-    d_in, d_out, seed, N, X_train, Y_train, X_test, Y_test, 
-    tau, n_steps, lr_in, lr_out, q, batch_size, 
-    last_particle_single_source, eval_every, ACTIVATION, num_repetitions, LOOP_SEED,
-    BASE_SETTING_STR
-    )
-else:
-    raise ValueError(f"Unknown dataset: {DATASET}")
 
 def loop_experiment(num_repetitions, loop_seed, train_fn, params0, kwargs, variants, dropout = True):
     final_params = {}
@@ -57,7 +44,7 @@ def loop_experiment(num_repetitions, loop_seed, train_fn, params0, kwargs, varia
 
 def save_results(final_params_gd, histories_gd, final_params_do, histories_do,
                  final_params_ram, histories_ram, setting_str, data_dir):
-    #os.makedirs(data_dir, exist_ok=True)
+    (Path("data") / data_dir).mkdir(parents=True, exist_ok=True)
     with open(f'data/{data_dir}/final_params_gd_{setting_str}.pkl', 'wb') as f:
         pickle.dump(final_params_gd, f)
     with open(f'data/{data_dir}/histories_gd_{setting_str}.pkl', 'wb') as f:
@@ -71,7 +58,33 @@ def save_results(final_params_gd, histories_gd, final_params_do, histories_do,
     with open(f'data/{data_dir}/histories_ram_{setting_str}.pkl', 'wb') as f:
         pickle.dump(histories_ram, f)
 
-def main():
+def main(optimizer_name="sgd", lr=None, shapes=None, steps=None, repetitions=None, keep_rate=None):
+    if DATASET == "mnist":
+        import mnist_config as config
+    elif DATASET == "cifar10":
+        import cifar10_config as config
+    else:
+        raise ValueError(f"Unknown dataset: {DATASET}")
+
+    optimizer = {"sgd": None, "adam": Adam(), "muon": ParticleMuon()}[optimizer_name]
+    if lr is None:
+        lr = config.tau if optimizer is None else 1e-3
+    n_steps = config.n_steps if steps is None else steps
+    num_repetitions = config.num_repetitions if repetitions is None else repetitions
+    q = config.q if keep_rate is None else keep_rate
+    if not 0 < q <= 1 or min(n_steps, num_repetitions) < 1:
+        raise ValueError("Keep rate must be in (0, 1] and steps and repetitions must be positive")
+    if shapes is not None and any(min(shape) < 1 for shape in shapes):
+        raise ValueError("Depth and width must be positive")
+
+    lr_in, lr_out = config.lr_in, config.lr_out
+    data_dir = Path(DATASET) / mask_distribution
+    if optimizer is not None:
+        # Respect frozen embeddings; trainable ones use the adaptive outer rate.
+        lr_in = lr if lr_in else 0.0
+        lr_out = lr if lr_out else 0.0
+        data_dir /= optimizer_name
+
     D = 10 if DATASET == "mnist" else 50
     SHAPES = [
         (D,4,4),
@@ -125,7 +138,7 @@ def main():
         # (D,128,16),
         # (D,128,32),
         # (D,128,64),
-        # (D,128,128),
+        (D,128,128),
         # (D,128,256),
         # (D,128,512),
         # (D,128,1024),
@@ -158,42 +171,64 @@ def main():
         # (D,1024,1024),
         ]
 
+    if shapes is not None:
+        SHAPES = [(D, L, M) for L, M in shapes]
     for D,L,M in SHAPES:
         print(f"Running experiment with D={D}, L={L}, M={M}")
         VARML = 9*(M.bit_length()-1-2) + (L.bit_length()-1-2) # unique L and M identifier
         # init_seed = seed + 44 + VARML # make initialization different for each L and M (requires more repetitions to get good estimates)
-        init_seed = seed + 44
-        params0 = init_params(random.PRNGKey(init_seed), d_in, d_out, D, L, M)
+        init_seed = config.seed + 44
+        params0 = init_params(random.PRNGKey(init_seed), config.d_in, config.d_out, D, L, M)
         params0 = align_tracked_particle_across_layers(params0, particle_idx=-1)
-        general_kwargs = dict(X_train=X_train, Y_train=Y_train, X_test=X_test, Y_test=Y_test, 
-                        lr=tau, lr_in=lr_in, lr_out=lr_out, n_steps=n_steps, eval_every=eval_every, print_every=eval_every, 
-                        batch_size=batch_size, track_outputs=False, activation=ACTIVATION)
-        kwargs_do = general_kwargs | dict(q_layers=(q * jnp.ones(L)), q_in=1.0, q_out=1.0, 
-                        single_source_last_particle=last_particle_single_source)
+        general_kwargs = dict(
+            X_train=config.X_train, Y_train=config.Y_train, X_test=config.X_test, Y_test=config.Y_test,
+            lr=lr, lr_in=lr_in, lr_out=lr_out, n_steps=n_steps, eval_every=config.eval_every,
+            print_every=config.eval_every, batch_size=config.batch_size, track_outputs=False,
+            activation=config.ACTIVATION, optimizer=optimizer,
+        )
+        kwargs_do = general_kwargs | dict(
+            q_layers=q * jnp.ones(L), q_in=1.0, q_out=1.0,
+            single_source_last_particle=config.last_particle_single_source, mask_distribution=mask_distribution,
+        )
         variants = [
             "full_unit_dropout",
             "stochastic_depth",
             "single_source_M",
         ]
         # loop_seed = LOOP_SEED + VARML  # use different seeds for each M and L realizations (does not change the behaviour much)
-        loop_seed = LOOP_SEED
-        print("Running GD")
+        loop_seed = config.LOOP_SEED
+        print(f"Running {optimizer_name} baseline")
         final_params_gd, histories_gd = loop_experiment(num_repetitions, loop_seed, train_scan_ce_jit, params0, general_kwargs, ["gd"], dropout=False)
         print("Running Dropout")
         final_params_do, histories_do = loop_experiment(num_repetitions, loop_seed, train_dropout_scan_ce_jit, params0, kwargs_do, variants, dropout=True)
         print("Running RAM")
         final_params_ram, histories_ram = loop_experiment(num_repetitions, loop_seed, train_ram_scan_ce_jit, params0, kwargs_do, variants, dropout=True)
 
+        for variant in variants:
+            gaps = []
+            for dropout, ram in zip(final_params_do[variant], final_params_ram[variant]):
+                squared_distance = (dropout.U - ram.U) ** 2 + (dropout.V - ram.V) ** 2
+                gaps.append(jnp.sqrt(squared_distance.sum(axis=-1).max()))
+            print(f"{variant} mean final ΔZ = {float(jnp.mean(jnp.stack(gaps))):.6g}")
+
         ### Save results from this run
-        setting_str = f'L{L}_M{M}_D{D}' + BASE_SETTING_STR
+        setting_str = f'L{L}_M{M}_D{D}' + config.setting_str(lr, q, n_steps, num_repetitions)
         ### BEWARE: We write the entire resulting network parameters to disk (which can be large).
         save_results(
             final_params_gd, histories_gd, 
             final_params_do, histories_do, 
             final_params_ram, histories_ram, 
-            setting_str, data_dir=f"{DATASET}/{mask_distribution}"
+            setting_str, data_dir=data_dir
             )
 
 if __name__ == "__main__":
-    main()        
-
+    parser = argparse.ArgumentParser(description="Compare coupled Dropout and RaM training runs.")
+    parser.add_argument("--optimizer", choices=("sgd", "adam", "muon"), default="sgd")
+    parser.add_argument("--lr", type=float, help="Outer learning rate (adaptive default 0.001)")
+    parser.add_argument("--shape", dest="shapes", type=int, nargs=2, action="append",
+                        metavar=("L", "M"), help="Depth and width; repeat to compare sizes")
+    parser.add_argument("--steps", type=int)
+    parser.add_argument("--repetitions", type=int)
+    parser.add_argument("--keep-rate", type=float)
+    args = parser.parse_args()
+    main(args.optimizer, args.lr, args.shapes, args.steps, args.repetitions, args.keep_rate)
