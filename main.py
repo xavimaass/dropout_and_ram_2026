@@ -11,7 +11,7 @@ from src.jax_resnet.optimizers import Adam, ParticleMuon
 from src.jax_resnet.training import train_scan_ce_jit, train_dropout_scan_ce_jit, train_ram_scan_ce_jit
 from src.utils import align_tracked_particle_across_layers
 
-DATASET = "mnist"  # Task to solve: "mnist" or "cifar10"
+DATASET = "mnist"  # Default task: "mnist", "cifar10", or "cifar100"
 mask_distribution = "rescaled_bernoulli" # Distribution for sampling the dropout mask. Options: "rescaled_bernoulli" or "centered_gaussian"
 
 def loop_experiment(num_repetitions, loop_seed, train_fn, params0, kwargs, variants, dropout = True):
@@ -58,13 +58,17 @@ def save_results(final_params_gd, histories_gd, final_params_do, histories_do,
     with open(f'data/{data_dir}/histories_ram_{setting_str}.pkl', 'wb') as f:
         pickle.dump(histories_ram, f)
 
-def main(optimizer_name="sgd", lr=None, shapes=None, steps=None, repetitions=None, keep_rate=None):
-    if DATASET == "mnist":
+def main(optimizer_name="sgd", lr=None, shapes=None, steps=None, repetitions=None, keep_rate=None,
+         dataset=None):
+    dataset = DATASET if dataset is None else dataset
+    if dataset == "mnist":
         import mnist_config as config
-    elif DATASET == "cifar10":
+    elif dataset == "cifar10":
         import cifar10_config as config
+    elif dataset == "cifar100":
+        import cifar100_config as config
     else:
-        raise ValueError(f"Unknown dataset: {DATASET}")
+        raise ValueError(f"Unknown dataset: {dataset}")
 
     optimizer = {"sgd": None, "adam": Adam(), "muon": ParticleMuon()}[optimizer_name]
     if lr is None:
@@ -78,14 +82,14 @@ def main(optimizer_name="sgd", lr=None, shapes=None, steps=None, repetitions=Non
         raise ValueError("Depth and width must be positive")
 
     lr_in, lr_out = config.lr_in, config.lr_out
-    data_dir = Path(DATASET) / mask_distribution
+    data_dir = Path(dataset) / mask_distribution
     if optimizer is not None:
         # Respect frozen embeddings; trainable ones use the adaptive outer rate.
         lr_in = lr if lr_in else 0.0
         lr_out = lr if lr_out else 0.0
         data_dir /= optimizer_name
 
-    D = 10 if DATASET == "mnist" else 50
+    D = 10 if dataset == "mnist" else 50
     SHAPES = [
         (D,4,4),
         (D,4,8),
@@ -223,6 +227,7 @@ def main(optimizer_name="sgd", lr=None, shapes=None, steps=None, repetitions=Non
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Compare coupled Dropout and RaM training runs.")
+    parser.add_argument("--dataset", choices=("mnist", "cifar10", "cifar100"), default=DATASET)
     parser.add_argument("--optimizer", choices=("sgd", "adam", "muon"), default="sgd")
     parser.add_argument("--lr", type=float, help="Outer learning rate (adaptive default 0.001)")
     parser.add_argument("--shape", dest="shapes", type=int, nargs=2, action="append",
@@ -231,4 +236,5 @@ if __name__ == "__main__":
     parser.add_argument("--repetitions", type=int)
     parser.add_argument("--keep-rate", type=float)
     args = parser.parse_args()
-    main(args.optimizer, args.lr, args.shapes, args.steps, args.repetitions, args.keep_rate)
+    main(args.optimizer, args.lr, args.shapes, args.steps, args.repetitions, args.keep_rate,
+         dataset=args.dataset)
