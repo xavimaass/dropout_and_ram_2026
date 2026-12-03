@@ -68,8 +68,18 @@ def add_train_h_out(params_dict, history_dict, X_test, activation):
 
 def make_dataset_cifar10(N=None, seed=42, classes=None, root='./datasets/cifar10'):
     """Load CIFAR-10, cache under `root`, and return JAX arrays."""
-    train = tv_datasets.CIFAR10(root=root, train=True, download=True)
-    test = tv_datasets.CIFAR10(root=root, train=False, download=True)
+    return _make_dataset_cifar(tv_datasets.CIFAR10, 10, N, seed, classes, root)
+
+
+def make_dataset_cifar100(N=None, seed=42, classes=None, root='./datasets/cifar100'):
+    """Load CIFAR-100 fine labels with the same preparation as CIFAR-10."""
+    return _make_dataset_cifar(tv_datasets.CIFAR100, 100, N, seed, classes, root)
+
+
+def _make_dataset_cifar(dataset_class, n_classes, N, seed, classes, root):
+    """Preserve the official split; standardize both sets using training statistics."""
+    train = dataset_class(root=root, train=True, download=True)
+    test = dataset_class(root=root, train=False, download=True)
 
     # HWC uint8 -> float in [0,1]
     X_train = np.array(train.data, dtype=np.float32) / 255.0
@@ -77,7 +87,7 @@ def make_dataset_cifar10(N=None, seed=42, classes=None, root='./datasets/cifar10
     X_test = np.array(test.data, dtype=np.float32) / 255.0
     Y_test = np.array(test.targets, dtype=np.int32)
 
-    # Optional per-channel standardization using training statistics
+    # Per-channel standardization using the full training split, as in CIFAR-10.
     mean = X_train.mean(axis=(0, 1, 2), keepdims=True)
     std = X_train.std(axis=(0, 1, 2), keepdims=True)
     X_train = (X_train - mean) / std
@@ -102,7 +112,7 @@ def make_dataset_cifar10(N=None, seed=42, classes=None, root='./datasets/cifar10
         idx = rng.permutation(len(X_train))[:N]
         X_train, Y_train = X_train[idx], Y_train[idx]
 
-    n_classes = len(classes) if classes is not None else 10
+    n_classes = len(classes) if classes is not None else n_classes
     Y_train_oh = jax.nn.one_hot(Y_train, n_classes)
     Y_test_oh = jax.nn.one_hot(Y_test, n_classes)
 

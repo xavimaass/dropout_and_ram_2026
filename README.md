@@ -24,11 +24,46 @@ Subsequent runs reuse the cached files without downloading them again.
 
 The folder `src` contains the source code for the ResNet implementation. 
 The code for reproducing the result is organized in the following jupyter notebooks:
-- `mnist_config.py` and `cifar10_config` contain all the parameters to set up the runs of the different experiments (respectively on the MNIST and CIFAR10 datasets).
-- `main.py` contains the code for running the training dynamics of SGD-vanilla, SGD-Dropout and SGD-RaM on the relevant setting (for different configurations of (D, M, L)); and to save the results of the run. At the top of the file: define the DATASET and the mask_distribution. In the main() function: define the shapes to use in the experiment.
+- `mnist_config.py`, `cifar10_config.py`, and `cifar100_config.py` contain the parameters for the MNIST, CIFAR-10, and CIFAR-100 experiments.
+- `main.py` runs the baseline, Dropout, and RaM training dynamics and saves the results. Select the task with `--dataset mnist`, `--dataset cifar10`, or `--dataset cifar100` (default: MNIST), and select sizes with `--shape L M`. The mask distribution is set at the top of the file.
 - `plots_from_multi_runs.ipynb` contains the code for creating a dataframe of "results" from the saved checkpoints of a training run.
 - `plots_from_multi_runs_load.ipynb` contains the code for loading the "results" dataframe and producing the "convergence rate" plots displayed in the article.
 - `plot_params_single_run.ipynb` and `plot_test_loss_single_run.ipynb` contain the code for loading a training checkpoint directly and producing (respectively) the plots for: the parameters at the end of training or the test_loss throughout training for the different variants.
+
+## Comparing CIFAR-10 and CIFAR-100
+
+CIFAR-100 uses the 100 fine labels, with 50,000 training and 10,000 test
+images ([dataset description](https://www.cs.toronto.edu/~kriz/cifar.html)).
+Both CIFAR loaders preserve those official splits, standardize channels using
+the full training split's statistics, and flatten images to 3072 inputs.
+CIFAR-100 is cached under `datasets/cifar100/`. Set `N` in its configuration
+to subsample training data, or `classes` to select fine labels; the output
+dimension follows the selected classes.
+
+Run matching short experiments, for example:
+
+```bash
+uv run python main.py --dataset cifar10 --optimizer muon --lr 0.001 --shape 4 8 --steps 50 --repetitions 1
+uv run python main.py --dataset cifar100 --optimizer muon --lr 0.001 --shape 4 8 --steps 50 --repetitions 1
+```
+
+The CIFAR configurations share hidden dimension `D=50`, initialization and
+sampling seeds, batch size, keep rate, and default training length. Results
+are saved separately under `data/cifar10/` and `data/cifar100/`. For SGD,
+both configurations use `lr_out = 0.1*d_out`, so the output learning rate is
+1.0 for CIFAR-10 and 10.0 for full CIFAR-100. Set it explicitly in the
+configurations if the comparison requires identical output learning rates.
+Adam and Muon use the CLI learning rate for all trainable embeddings.
+
+In the plotting notebooks, select `DATASET = "cifar100"`. In
+`plot_test_loss_single_run.ipynb`, also match `optimizer`, `L, M`, and the
+`run_*` overrides to the saved run. For the example above, use
+`optimizer = "muon"`, `L, M = 4, 8`, and `run_repetitions = 1`; the other
+overrides can stay `None`. The loss plot autoscales for the selected task.
+Raw cross-entropy has a different reference level across datasets: uniform
+predictions give `log(10) ≈ 2.303` and `log(100) ≈ 4.605`. Compare
+Dropout–RaM gaps within each dataset, or use `loss / log(d_out)` when
+comparing loss relative to that reference across datasets.
 
 ## Comparing Dropout and RaM with Adam or Muon
 
