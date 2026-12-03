@@ -72,7 +72,7 @@ def main(optimizer_name="sgd", lr=None, shapes=None, steps=None, repetitions=Non
 
     optimizer = {"sgd": None, "adam": Adam(), "muon": ParticleMuon()}[optimizer_name]
     if lr is None:
-        lr = config.tau if optimizer is None else 1e-3
+        lr = config.tau
     n_steps = config.n_steps if steps is None else steps
     num_repetitions = config.num_repetitions if repetitions is None else repetitions
     q = config.q if keep_rate is None else keep_rate
@@ -84,10 +84,9 @@ def main(optimizer_name="sgd", lr=None, shapes=None, steps=None, repetitions=Non
     lr_in, lr_out = config.lr_in, config.lr_out
     data_dir = Path(dataset) / mask_distribution
     if optimizer is not None:
-        # Respect frozen embeddings; trainable ones use the adaptive outer rate.
-        lr_in = lr if lr_in else 0.0
-        lr_out = lr if lr_out else 0.0
         data_dir /= optimizer_name
+
+    print(f"Learning rates: lr={lr}, lr_in={lr_in}, lr_out={lr_out}")
 
     D = 10 if dataset == "mnist" else 50
     SHAPES = [
@@ -229,7 +228,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Compare coupled Dropout and RaM training runs.")
     parser.add_argument("--dataset", choices=("mnist", "cifar10", "cifar100"), default=DATASET)
     parser.add_argument("--optimizer", choices=("sgd", "adam", "muon"), default="sgd")
-    parser.add_argument("--lr", type=float, help="Outer learning rate (adaptive default 0.001)")
+    parser.add_argument("--lr", type=float,
+                        help="Residual learning rate (default: config.tau); embedding rates come from the dataset config")
     parser.add_argument("--shape", dest="shapes", type=int, nargs=2, action="append",
                         metavar=("L", "M"), help="Depth and width; repeat to compare sizes")
     parser.add_argument("--steps", type=int)

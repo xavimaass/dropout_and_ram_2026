@@ -43,17 +43,22 @@ dimension follows the selected classes.
 Run matching short experiments, for example:
 
 ```bash
-uv run python main.py --dataset cifar10 --optimizer muon --lr 0.001 --shape 4 8 --steps 50 --repetitions 1
-uv run python main.py --dataset cifar100 --optimizer muon --lr 0.001 --shape 4 8 --steps 50 --repetitions 1
+uv run python main.py --dataset cifar10 --optimizer muon --shape 4 8 --steps 50 --repetitions 1
+uv run python main.py --dataset cifar100 --optimizer muon --shape 4 8 --steps 50 --repetitions 1
 ```
 
 The CIFAR configurations share hidden dimension `D=50`, initialization and
 sampling seeds, batch size, keep rate, and default training length. Results
-are saved separately under `data/cifar10/` and `data/cifar100/`. For SGD,
-both configurations use `lr_out = 0.1*d_out`, so the output learning rate is
+are saved separately under `data/cifar10/` and `data/cifar100/`. For every
+optimizer, both configurations use `lr_out = 0.1*d_out`, so the configured output learning rate is
 1.0 for CIFAR-10 and 10.0 for full CIFAR-100. Set it explicitly in the
 configurations if the comparison requires identical output learning rates.
-Adam and Muon use the CLI learning rate for all trainable embeddings.
+All optimizers default to `lr = config.tau` and preserve `config.lr_in` and
+`config.lr_out`. Passing `--lr` overrides only the residual learning rate.
+For full CIFAR-100, the defaults are `lr=0.4`, `lr_in=0.4/3072`, and
+`lr_out=10.0`. SGD multiplies embedding rates by `D` when applying raw
+gradients; Adam and Muon apply the configured rates directly to their
+optimizer directions.
 
 In the plotting notebooks, select `DATASET = "cifar100"`. In
 `plot_test_loss_single_run.ipynb`, also match `optimizer`, `L, M`, and the
@@ -81,6 +86,12 @@ Each run prints the final parameter gap ΔZ for each mask variant. It takes the 
 - **Adam** uses bias-corrected first and second moments, with defaults `beta1=0.9`, `beta2=0.999`, and `eps=1e-8`. The second moment squares the masked gradient.
 - **ParticleMuon** uses EMA momentum (`beta=0.95`), Nesterov, and five quintic Newton–Schulz iterations. Each layer's `U` and `V` gets a separate transform. For momentum input `A`, the initial iterate is `A / (||A||_F + eps*sqrt(M))` and the output is `sqrt(M)*X_final`, with `eps=1e-7`.
 
-MNIST freezes the input and output embeddings. For trainable embeddings, the driver uses raw gradients and the adaptive outer learning rate. Muon uses a width multiplier of one on those matrices. The adaptive default learning rate is 0.001. SGD remains the default optimizer for reproducing the paper.
+MNIST freezes the input and output embeddings through `lr_in=lr_out=0`.
+Adam and Muon transform raw embedding gradients, then apply the dataset's
+configured `lr_in` and `lr_out`. Muon uses a width multiplier of one on those
+matrices. All optimizers use `config.tau` unless `--lr` is provided; there is
+no separate adaptive learning-rate default. To plot an older run with a
+different learning rate, set `run_lr` to that run's value in the loss notebook.
+SGD remains the default optimizer for reproducing the paper.
 
 In Python, pass `optimizer=Adam(...)` or `optimizer=ParticleMuon(...)` from `src.jax_resnet.optimizers` to the MSE or cross-entropy training scans. For a custom loop, initialize `state = optimizer.init(params)` once and carry the returned state through each call to `src.jax_resnet.training.optimizer_step`. The masked adaptive scans default to `full_unit_dropout`, with one scalar per unit shared across coordinates and examples. The experiment driver also tests width-shared and depth-shared unit masks and uses the dataset configuration for the tracked last particle.
